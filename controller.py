@@ -65,6 +65,7 @@ class Controller:
         if data is None:
             return None
         encoded = json.loads(data.decode("utf-8"))
+        # RGB frames arrive as JPEG; "*_depth" maps as 16-bit PNG (uint16 mm)
         return {
             name: np.array(Image.open(io.BytesIO(base64.b64decode(b))))
             for name, b in encoded.items()
@@ -108,6 +109,8 @@ if __name__ == "__main__":
                 down_box = cvp.process_pipe(frames['down'])[0]
                 cvp.show('pipe (front | down)', np.hstack([front_box, down_box]), bgr=False)
                 MOVEMENT = dock.process(frames)
+                print(f"\rstage={dock.stage} dist={dock.distance} move={tuple(round(v, 2) for v in MOVEMENT)}   ",
+                      end="", flush=True)
                 # print(w * h)
                 # if w * h < 0.2:
                 #     MOVEMENT = (0, 0, -1, 0, 0, 0)

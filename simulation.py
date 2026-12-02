@@ -25,6 +25,7 @@ if os.path.exists("/usr/bin/ffmpeg"):
     media.set_ffmpeg("/usr/bin/ffmpeg")
 
 ROV_CAMERA = ["front", 'down']
+DEPTH_SCALE = 2   # depth maps are sent at 1/DEPTH_SCALE resolution, as 16-bit PNG in mm
 
 class MuJoCoBase():
     # restoring spring/damper for _jiggle's roll & pitch, in N*m per rad and per rad/s.
@@ -33,7 +34,14 @@ class MuJoCoBase():
     JIGGLE_K = 0.2
     JIGGLE_D = 0.1
 
-    def __init__(self, xml_path, width=960, height=540, controller_host=None, controller_port=65432):
+    # velocity-tracking gains for thruster mode: force/torque per unit velocity error,
+    # and the attitude spring that keeps roll/pitch level (no buoyancy in this model).
+    VEL_KP = 60.0
+    ANG_KP = 4.0
+    LEVEL_KP = 6.0
+
+    def __init__(self, xml_path, width=960, height=540, controller_host=None, controller_port=65432,
+                 use_thrusters=None):
         self.model = mj.MjModel.from_xml_path(xml_path)   # MuJoCo model
         self.data = mj.MjData(self.model)                 # MuJoCo data
         self.renderer = mj.Renderer(self.model, height=height, width=width)
@@ -60,6 +68,11 @@ class MuJoCoBase():
         self.bid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "base_link")
 
         self._build_allocation()
+        # Thruster mode (ROV_THRUSTERS=1): the movement vector is a body-frame velocity
+        # setpoint tracked through the 8 thrusters, instead of written straight into qvel.
+        if use_thrusters is None:
+            use_thrusters = os.environ.get("ROV_THRUSTERS", "0") == "1"
+        self.use_thrusters = use_thrusters
 
         self._sock = None
         if controller_host is not None:
@@ -121,16 +134,9 @@ class MuJoCoBase():
                 except (json.JSONDecodeError, ValueError):
                     continue
 
-                self.movement.move(x, y, z, rx, ry, rz)
-                self.data.qvel[0:6] = self.movement.get_move()
-
-                target = self.data.time + physics_dt
-                while self.data.time < target:
-                    mj.mj_step(self.model, self.data)
-
-                frame = self._frame()
-                send_data = {cam: self._frame(cam) for cam in ROV_CAMERA}
+                send_data = self.step_and_capture((x, y, z, rx, ry, rz), physics_dt)
                 self._send_frame(send_data)
+                frame = self._frame()
 
                 photo = ImageTk.PhotoImage(Image.fromarray(frame))
                 label.configure(image=photo)
@@ -149,13 +155,31 @@ class MuJoCoBase():
             except tk.TclError:
                 pass
 
+    def step_and_capture(self, move, physics_dt=1 / 60):
+        """Apply one [x,y,z,rx,ry,rz] body-frame command, advance physics by
+        physics_dt, and return the camera frames plus depth maps:
+        {"front", "down"} RGB and {"front_depth", "down_depth"} uint16 mm."""
+        self.movement.move(*move)
+        target = self.data.time + physics_dt
+        while self.data.time < target:
+            self.controller()
+            mj.mj_step(self.model, self.data)
+        frames = {cam: self._frame(cam) for cam in ROV_CAMERA}
+        for cam in ROV_CAMERA:
+            frames[cam + "_depth"] = self._depth(cam)
+        return frames
+
     def _send_frame(self, frames):
         """Send a dict of rendered frames (e.g. {"front": front, "down": down})
-        back as one length-prefixed JSON payload of base64-encoded JPEGs."""
+        back as one length-prefixed JSON payload of base64-encoded images:
+        JPEG for RGB, 16-bit PNG (millimetres) for *_depth maps."""
         encoded = {}
         for name, frame in frames.items():
             buf = io.BytesIO()
-            Image.fromarray(frame).save(buf, format="JPEG", quality=80)
+            if frame.dtype == np.uint16:
+                Image.fromarray(frame).save(buf, format="PNG")
+            else:
+                Image.fromarray(frame).save(buf, format="JPEG", quality=80)
             encoded[name] = base64.b64encode(buf.getvalue()).decode("ascii")
         data = json.dumps(encoded).encode("utf-8")
         self._sock.sendall(struct.pack(">I", len(data)) + data)
@@ -179,9 +203,28 @@ class MuJoCoBase():
         self.data.ctrl[:] = np.clip(ctrl, -1.0, 1.0)
 
     def controller(self):
-        """Per-step hook used by simulate() (the standalone tkinter viewer).
-        Not used by run_networked(), which drives mj_step itself."""
-        self.data.qvel[0:6] = self.movement.get_move()
+        """Per-physics-step hook: apply the current movement vector.
+
+        The movement is in the BODY frame ([forward, left, up, roll, pitch, yaw]),
+        which is what the behaviours assume. A free joint's qvel holds linear
+        velocity in the WORLD frame (angular is already body frame), so the
+        linear part is rotated by the body orientation; without this, any yaw
+        would make "forward" point the wrong way."""
+        cmd = np.asarray(self.movement.get_move(), dtype=float)
+        R = self.data.xmat[self.bid].reshape(3, 3)           # body -> world
+        if not self.use_thrusters:
+            self.data.qvel[0:3] = R @ cmd[:3]
+            self.data.qvel[3:6] = cmd[3:]
+            return
+        # thruster mode: P-control body velocity to the setpoint, hold roll/pitch level
+        v_body = R.T @ self.data.qvel[0:3]
+        w_body = self.data.qvel[3:6]
+        up_body = R.T @ np.array([0.0, 0.0, 1.0])            # world up, seen from the body
+        force = self.VEL_KP * (cmd[:3] - v_body)
+        torque = self.ANG_KP * (cmd[3:] - w_body)
+        torque[0] -= self.LEVEL_KP * up_body[1]              # roll back toward level
+        torque[1] += self.LEVEL_KP * up_body[0]              # pitch back toward level
+        self.set_wrench(*force, *torque)
 
     def _jiggle(self):
         """Gentle sinusoidal push so the ROV drifts and rocks in the water.
@@ -204,6 +247,18 @@ class MuJoCoBase():
         cam = self.active_cam if camera is None else camera
         self.renderer.update_scene(self.data, camera=cam, scene_option=self.opt)
         return self.renderer.render()
+
+    def _depth(self, camera):
+        """Planar depth (metres -> uint16 millimetres) from a camera, downscaled
+        by DEPTH_SCALE. Stands in for the OAK-D's stereo depth."""
+        self.renderer.enable_depth_rendering()
+        try:
+            self.renderer.update_scene(self.data, camera=camera, scene_option=self.opt)
+            z = self.renderer.render()
+        finally:
+            self.renderer.disable_depth_rendering()
+        z = z[::DEPTH_SCALE, ::DEPTH_SCALE]
+        return np.clip(z * 1000.0, 0, 65535).astype(np.uint16)
 
     def render(self, out_path="render.png"):
         """Save a single still frame."""

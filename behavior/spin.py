@@ -7,9 +7,9 @@ class Spin:
 
     def current_pos(self, x, y, z, roll, pitch, yaw):
         if self.prev_yaw is not None:
-            d = (roll - self.prev_yaw + 180.0) % 360.0 - 180.0   # shortest signed step
+            d = (yaw - self.prev_yaw + 180.0) % 360.0 - 180.0   # shortest signed step
             self.total += d
-        self.prev_yaw =roll 
+        self.prev_yaw = yaw
 
     def complete_task(self, state=True):
         self.task_complete = state
